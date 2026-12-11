@@ -1,0 +1,157 @@
+# --- IMPORTS ---
+import os  # Used to delete temporary files from your computer after processing
+import tempfile  # Used to create a temporary file on disk so PyPDFLoader can read the uploaded PDF
+import streamlit as st  # Main library used to build the web-based user interface
+from langchain_community.document_loaders import PyPDFLoader  # Reads PDF files and extracts text page-by-page
+from langchain_text_splitters import RecursiveCharacterTextSplitter  # Breaks long text into smaller overlapping chunks
+from langchain_huggingface import HuggingFaceEmbeddings  # Converts text into numerical vectors locally using HuggingFace models
+from langchain_chroma import Chroma  # Local vector database used to store and search document embeddings
+from langchain_ollama import ChatOllama  # Connects LangChain to local LLMs running via Ollama
+from langchain_core.prompts import ChatPromptTemplate  # Structures the system instructions and context sent to the LLM
+from langchain_core.output_parsers import StrOutputParser  # Extracts clean plain-text string output from the LLM's response
+
+# --- 1. PAGE SETUP ---
+# Configures the browser tab title and favicon emoji
+st.set_page_config(page_title="Study Buddy RAG", page_icon="📚")
+# Displays the main heading at the top of the web app
+st.title("📚 Study Buddy — Local PDF Q&A Chatbot")
+
+# --- 2. SIDEBAR FOR MODEL SELECTION & PDF UPLOAD ---
+# Opens a container block for everything placed in the left sidebar
+with st.sidebar:
+    # Adds a section header inside the sidebar
+    st.header("Setup")
+    # Creates a dropdown menu so the user can pick which local Ollama model to use
+    model_name = st.selectbox(
+        "Choose Ollama Model",
+        ["llama3.2", "qwen2.5", "mistral", "llama3"]
+    )
+    # Creates a file upload widget restricted strictly to .pdf files
+    uploaded_file = st.file_uploader("Upload a PDF", type="pdf")
+    # Creates a clickable button that triggers PDF indexing when pressed
+    process_btn = st.button("Process PDF")
+
+# --- 3. LOAD LOCAL EMBEDDING MODEL ---
+# Caches the embedding model in memory so Streamlit doesn't reload it on every click
+@st.cache_resource
+def get_embeddings():
+    # Loads the lightweight, offline 'all-MiniLM-L6-v2' sentence-transformer model
+    return HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+
+# --- 4. INGEST, CHUNK, AND STORE IN CHROMADB ---
+# Defines a function that processes the uploaded PDF and builds a searchable vector database
+def build_vectorstore(pdf_file):
+    # Creates a temporary .pdf file on disk because PyPDFLoader requires a file path (not raw memory bytes)
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+        # Writes the uploaded PDF's binary data into the temporary file
+        tmp.write(pdf_file.read())
+        # Saves the temporary file's path so we can load and later delete it
+        tmp_path = tmp.name
+
+    # Uses try...finally to guarantee the temporary file is deleted even if an error occurs
+    try:
+        # Initializes the PDF loader pointing to the temporary file path
+        loader = PyPDFLoader(tmp_path)
+        # Extracts text from every page into a list of LangChain Document objects (with page metadata)
+        docs = loader.load()
+
+        # Configures the text splitter: 1000 characters per chunk, sharing 200 characters between adjacent chunks
+        splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000,
+            chunk_overlap=200
+        )
+        # Splits the extracted pages into smaller, searchable text chunks
+        chunks = splitter.split_documents(docs)
+
+        # Generates embeddings for all chunks and saves them locally inside the './chroma_db' folder
+        vectorstore = Chroma.from_documents(
+            documents=chunks,
+            embedding=get_embeddings(),
+            persist_directory="./chroma_db"
+        )
+        # Returns both the ready-to-use vector database and the total number of indexed chunks
+        return vectorstore, len(chunks)
+    finally:
+        # Deletes the temporary PDF file from disk to keep your system clean
+        os.remove(tmp_path)
+
+# Runs this block only when the user clicks the "Process PDF" button
+if process_btn:
+    # Checks if the user clicked the button without uploading a PDF first
+    if not uploaded_file:
+        # Shows a yellow warning message in the sidebar
+        st.sidebar.warning("Please upload a PDF first.")
+    else:
+        # Displays an expandable status spinner in the sidebar while indexing runs
+        with st.sidebar.status("Indexing your PDF..."):
+            # Calls build_vectorstore() to create the Chroma database and get the chunk count
+            vs, chunk_count = build_vectorstore(uploaded_file)
+            # Saves the vectorstore inside Streamlit's session_state so it persists across chat messages
+            st.session_state.vectorstore = vs
+        # Shows a green success banner with the exact number of indexed chunks
+        st.sidebar.success(f"Ready! Indexed {chunk_count} chunks.")
+
+# --- 5. CHAT INTERFACE ---
+# Initializes an empty chat history list in session_state on the first page load
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+# Loops through all past messages in session_state and re-renders them on screen
+for msg in st.session_state.messages:
+    # Creates a chat bubble styled for either "user" or "assistant"
+    with st.chat_message(msg["role"]):
+        # Renders the message text with Markdown formatting
+        st.markdown(msg["content"])
+
+# Displays the bottom chat input box and captures user input using the walrus operator (:=)
+if prompt := st.chat_input("Ask a question about your PDF..."):
+    # Stops execution if the user tries to chat before processing a PDF
+    if "vectorstore" not in st.session_state:
+        st.error("Please upload and process a PDF in the sidebar first.")
+        st.stop()
+
+    # Appends the user's new question to the chat history list
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    # Displays the user's question immediately in a user chat bubble
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    # Converts the Chroma vectorstore into a retriever that fetches the top 4 most similar chunks
+    retriever = st.session_state.vectorstore.as_retriever(search_kwargs={"k": 4})
+    # Searches ChromaDB using the user's question and returns the 4 closest Document chunks
+    retrieved_docs = retriever.invoke(prompt)
+    # Joins the text content of all 4 retrieved chunks into a single context string separated by blank lines
+    context_text = "\n\n".join([doc.page_content for doc in retrieved_docs])
+
+    # Defines the strict grounding prompt so the LLM answers ONLY from the retrieved PDF context
+    rag_prompt = ChatPromptTemplate.from_template(
+        """You are a helpful Study Buddy. Answer the question using ONLY the context below.
+If the answer is not in the context, say "I couldn't find that in your uploaded PDF."
+
+Context:
+{context}
+
+Question: {question}"""
+    )
+
+    # Initializes the selected Ollama model with temperature=0 for deterministic, factual answers
+    llm = ChatOllama(model=model_name, temperature=0)
+    # Chains the prompt, local LLM, and string output parser together using LangChain Expression Language (LCEL)
+    chain = rag_prompt | llm | StrOutputParser()
+
+    # Opens an assistant chat bubble to display the AI's response
+    with st.chat_message("assistant"):
+        # Shows a "Thinking..." spinner while Ollama generates the answer locally
+        with st.spinner("Thinking..."):
+            # Runs the chain by injecting the retrieved PDF context and the user's question
+            answer = chain.invoke({"context": context_text, "question": prompt})
+        # Displays the generated answer in the chat bubble
+        st.markdown(answer)
+
+        # Extracts unique 1-based page numbers from the retrieved chunks' metadata and sorts them
+        pages = sorted({doc.metadata.get("page", 0) + 1 for doc in retrieved_docs})
+        # Displays the source page numbers as a small caption below the answer
+        st.caption(f"📖 Sources: Page(s) {', '.join(map(str, pages))}")
+
+    # Saves the assistant's response to session_state so it stays visible on future reruns
+    st.session_state.messages.append({"role": "assistant", "content": answer})
